@@ -417,7 +417,9 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     one_control_with_subtitle(
         ui,
         "Check for a new version",
-        &tr("When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine."),
+        &tr(
+            "When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine.",
+        ),
         |ui| {
             if widgets::toggle(ui, &mut app.settings.check_for_updates, "Check quietly").changed() {
                 app.settings_changed();
