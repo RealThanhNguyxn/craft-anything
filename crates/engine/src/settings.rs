@@ -6,6 +6,32 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Local bookkeeping for quiet desktop update checks, independent of user settings.
+#[derive(Default, Deserialize, Serialize)]
+pub struct StartupUpdateCache {
+    pub attempted_at: Option<u64>,
+    pub offer: Option<CachedUpdateOffer>,
+}
+
+/// Display metadata only; installer assets must come from a fresh release check.
+#[derive(Deserialize, Serialize)]
+pub struct CachedUpdateOffer {
+    pub tag: String,
+    pub page: String,
+}
+
+impl StartupUpdateCache {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = craft_anything_platform::fs::write_atomic(path, &bytes);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {

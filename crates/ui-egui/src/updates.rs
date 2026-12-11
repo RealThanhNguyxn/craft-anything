@@ -1,9 +1,9 @@
 //! Native release checks and verified installation through craft-update's platform helpers.
 use crate::i18n::{tr, trf};
 use crate::widgets::{Button, ButtonKind};
+use craft_anything_engine::settings::{CachedUpdateOffer, StartupUpdateCache};
 use craft_update::pins::{Choice, Pins};
 use craft_update::{App, Http, Paths, Platform, Release, Stop, self_update};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,29 +43,14 @@ fn with_installability(result: Result<Option<Release>, String>) -> (Result<Optio
 
 const STARTUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[derive(Default, Deserialize, Serialize)]
-struct SavedCheck {
-    attempted_at: Option<u64>,
-    offer: Option<SavedOffer>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct SavedOffer {
-    tag: String,
-    page: String,
-}
-
-impl SavedOffer {
-    fn for_current_version(self) -> Option<Release> {
-        let version = craft_update::version::parse(&self.tag)?;
-        let running = self_update::current_version(&APP, VERSION)?;
-        if !craft_update::version::offers_update(&version, &running) {
-            return None;
-        }
-        // A cached offer can link to Releases, but only a fresh check can supply installer assets.
-        let html_url = craft_update::release::safe_release_html_url(APP.repo, &self.page).unwrap_or_else(|| APP.releases_url());
-        Some(Release { tag: self.tag, version: Some(version), html_url, ..Release::default() })
+fn cached_release(offer: CachedUpdateOffer) -> Option<Release> {
+    let version = craft_update::version::parse(&offer.tag)?;
+    let running = self_update::current_version(&APP, VERSION)?;
+    if !craft_update::version::offers_update(&version, &running) {
+        return None;
     }
+    let html_url = craft_update::release::safe_release_html_url(APP.repo, &offer.page).unwrap_or_else(|| APP.releases_url());
+    Some(Release { tag: offer.tag, version: Some(version), html_url, ..Release::default() })
 }
 
 fn startup_release_check() -> (Result<Option<Release>, String>, bool) {
@@ -80,31 +65,23 @@ fn startup_release_check() -> (Result<Option<Release>, String>, bool) {
 }
 
 fn startup_check_using(path: &Path, now: u64, fetch: impl FnOnce() -> Result<Option<Release>, String>) -> (Result<Option<Release>, String>, bool) {
-    let mut saved: SavedCheck = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let mut saved = StartupUpdateCache::load(path);
     if saved.attempted_at.and_then(|attempt| now.checked_sub(attempt)).is_some_and(|age| age < STARTUP_INTERVAL.as_secs()) {
-        return (Ok(saved.offer.and_then(SavedOffer::for_current_version)), false);
+        return (Ok(saved.offer.and_then(cached_release)), false);
     }
     // An interrupted or failed request still counts; leave the last successful offer intact.
     saved.attempted_at = Some(now);
-    saved.write(path);
+    saved.save(path);
     match fetch() {
         Ok(release) => {
-            saved.offer = release.as_ref().map(|release| SavedOffer { tag: release.tag.clone(), page: release.html_url.clone() });
-            saved.write(path);
+            saved.offer = release.as_ref().map(|release| CachedUpdateOffer { tag: release.tag.clone(), page: release.html_url.clone() });
+            saved.save(path);
             with_installability(Ok(release))
         }
-        Err(error) => match saved.offer.and_then(SavedOffer::for_current_version) {
+        Err(error) => match saved.offer.and_then(cached_release) {
             Some(release) => (Ok(Some(release)), false),
             None => (Err(error), false),
         },
-    }
-}
-
-impl SavedCheck {
-    fn write(&self, path: &Path) {
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            let _ = craft_anything_platform::fs::write_atomic(path, &bytes);
-        }
     }
 }
 
@@ -534,7 +511,7 @@ mod tests {
             }
 
             let result = startup_check_using(&path, 2 * interval, || {
-                let saved: SavedCheck = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let saved = StartupUpdateCache::load(&path);
                 assert_eq!(saved.attempted_at, Some(2 * interval), "the attempt is on disk before the request");
                 Err("offline".into())
             });
