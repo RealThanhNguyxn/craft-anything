@@ -413,6 +413,17 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
             widgets::toggle(ui, &mut app.state.show_raw, "Show the Raw tab");
         },
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    one_control_with_subtitle(
+        ui,
+        "Check for a new version",
+        &tr("When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine."),
+        |ui| {
+            if widgets::toggle(ui, &mut app.settings.check_for_updates, "Check quietly").changed() {
+                app.settings_changed();
+            }
+        },
+    );
     one_control(ui, "Show the welcome again", "Runs the first-run steps next time.", |ui| {
         if widgets::secondary(ui, Some("refresh-cw"), "Reset").clicked() {
             app.settings.first_run_done = false;

@@ -209,3 +209,8 @@ A build {builder} is already running keeps the limit it started with; a change h
 Show the card
 Craft Anything counts only builds it bills to an API key itself, so {builder}'s builds aren't counted against a spending limit.
 {builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.
+Craft Anything {new} is available (you have {now}).
+Get it
+Later
+Check quietly
+When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine.
