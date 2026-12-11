@@ -3,7 +3,10 @@ use crate::i18n::{tr, trf};
 use crate::widgets::{Button, ButtonKind};
 use craft_update::pins::{Choice, Pins};
 use craft_update::{App, Http, Paths, Platform, Release, Stop, self_update};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP: App = App::new("craft-anything", "Craft Anything", "Build and investigate apps", "storytold/craft-anything");
 /// The version running, as the window and Home's notice name it.
@@ -21,15 +24,88 @@ fn stable_choice() -> Result<(), String> {
 /// Check for a newer stable release and whether this installation can install it itself.
 /// A launcher choice other than stable ends the check before any request.
 fn release_check() -> (Result<Option<Release>, String>, bool) {
-    let result = stable_choice()
-        .and_then(|()| Http::new(concat!("Craft Anything/", env!("CARGO_PKG_VERSION"))))
-        .and_then(|http| craft_update::check_for_update(&APP, &http, VERSION).map_err(|error| error.to_string()));
+    with_installability(stable_choice().and_then(|()| fetch_release()))
+}
+
+fn fetch_release() -> Result<Option<Release>, String> {
+    Http::new(concat!("Craft Anything/", env!("CARGO_PKG_VERSION")))
+        .and_then(|http| craft_update::check_for_update(&APP, &http, VERSION).map_err(|error| error.to_string()))
+}
+
+fn with_installability(result: Result<Option<Release>, String>) -> (Result<Option<Release>, String>, bool) {
     let installable = result
         .as_ref()
         .ok()
         .and_then(|release| release.as_ref())
         .is_some_and(|release| self_update::is_self_updating(&APP) && self_update::release_installs(&APP, release));
     (result, installable)
+}
+
+const STARTUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Default, Deserialize, Serialize)]
+struct SavedCheck {
+    attempted_at: Option<u64>,
+    offer: Option<SavedOffer>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedOffer {
+    tag: String,
+    page: String,
+}
+
+impl SavedOffer {
+    fn for_current_version(self) -> Option<Release> {
+        let version = craft_update::version::parse(&self.tag)?;
+        let running = self_update::current_version(&APP, VERSION)?;
+        if !craft_update::version::offers_update(&version, &running) {
+            return None;
+        }
+        // A cached offer can link to Releases, but only a fresh check can supply installer assets.
+        let html_url = craft_update::release::safe_release_html_url(APP.repo, &self.page).unwrap_or_else(|| APP.releases_url());
+        Some(Release { tag: self.tag, version: Some(version), html_url, ..Release::default() })
+    }
+}
+
+fn startup_release_check() -> (Result<Option<Release>, String>, bool) {
+    if let Err(error) = stable_choice() {
+        return (Err(error), false);
+    }
+    let Ok(paths) = Paths::for_app(&APP) else {
+        return with_installability(fetch_release());
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    startup_check_using(&paths.cache.join("startup-update.json"), now, fetch_release)
+}
+
+fn startup_check_using(path: &Path, now: u64, fetch: impl FnOnce() -> Result<Option<Release>, String>) -> (Result<Option<Release>, String>, bool) {
+    let mut saved: SavedCheck = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    if saved.attempted_at.and_then(|attempt| now.checked_sub(attempt)).is_some_and(|age| age < STARTUP_INTERVAL.as_secs()) {
+        return (Ok(saved.offer.and_then(SavedOffer::for_current_version)), false);
+    }
+    // An interrupted or failed request still counts; leave the last successful offer intact.
+    saved.attempted_at = Some(now);
+    saved.write(path);
+    match fetch() {
+        Ok(release) => {
+            saved.offer = release.as_ref().map(|release| SavedOffer { tag: release.tag.clone(), page: release.html_url.clone() });
+            saved.write(path);
+            with_installability(Ok(release))
+        }
+        Err(error) => match saved.offer.and_then(SavedOffer::for_current_version) {
+            Some(release) => (Ok(Some(release)), false),
+            None => (Err(error), false),
+        },
+    }
+}
+
+impl SavedCheck {
+    fn write(&self, path: &Path) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = craft_anything_platform::fs::write_atomic(path, &bytes);
+        }
+    }
 }
 
 enum Reply {
@@ -129,7 +205,7 @@ impl Updates {
         {
             self.apply_outcome(self_update::take_outcome(&paths, VERSION));
         }
-        self.start_requested_check(ctx, release_check);
+        self.start_requested_check(ctx, startup_release_check);
         let reply = self.worker.as_ref().map(Receiver::try_recv);
         match reply {
             Some(Ok(Reply::Checked(result, installable))) => {
@@ -444,6 +520,33 @@ mod tests {
 
     fn newer_release() -> Release {
         Release { tag: "v99.0.0".into(), version: craft_update::version::parse("99.0.0"), html_url: APP.releases_url(), ..Release::default() }
+    }
+
+    #[test]
+    fn startup_throttles_failed_attempts_across_launches_and_keeps_any_saved_offer() {
+        let interval = STARTUP_INTERVAL.as_secs();
+        for previous in [None, Some(newer_release())] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("startup-update.json");
+            let expected = previous.as_ref().map(Release::version_label);
+            if previous.is_some() {
+                assert!(startup_check_using(&path, interval, || Ok(previous)).0.unwrap().is_some());
+            }
+
+            let result = startup_check_using(&path, 2 * interval, || {
+                let saved: SavedCheck = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(saved.attempted_at, Some(2 * interval), "the attempt is on disk before the request");
+                Err("offline".into())
+            });
+            assert_eq!(result.0.ok().flatten().as_ref().map(Release::version_label), expected);
+
+            let (result, installable) = startup_check_using(&path, 2 * interval + 1, || panic!("a second launch must not fetch"));
+            assert_eq!(result.unwrap().as_ref().map(Release::version_label), expected);
+            assert!(!installable, "a cached notice cannot supply installer assets");
+
+            assert!(startup_check_using(&path, 3 * interval, || Ok(None)).0.unwrap().is_none());
+            assert!(startup_check_using(&path, 3 * interval + 1, || panic!("the successful check is also throttled")).0.unwrap().is_none());
+        }
     }
 
     #[test]
