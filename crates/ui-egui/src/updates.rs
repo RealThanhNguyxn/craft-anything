@@ -499,6 +499,52 @@ mod tests {
         Release { tag: "v99.0.0".into(), version: craft_update::version::parse("99.0.0"), html_url: APP.releases_url(), ..Release::default() }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_frame_offers_the_saved_release_during_the_startup_throttle() {
+        const CHILD: &str = "CRAFT_STARTUP_UPDATE_TEST_CHILD";
+        if let Some(cache) = std::env::var_os(CHILD) {
+            let paths = Paths::for_app(&APP).expect("isolated app folders");
+            assert!(paths.cache.starts_with(Path::new(&cache)));
+            let release = newer_release();
+            let expected = release.version_label();
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("current time").as_secs();
+            StartupUpdateCache { attempted_at: Some(now), offer: Some(CachedUpdateOffer { tag: release.tag, page: release.html_url }) }
+                .save(&paths.cache.join("startup-update.json"));
+
+            let mut updates = Updates::default();
+            updates.check_at_start();
+            draw(&mut updates, true, false);
+            if let Some(worker) = updates.worker.take() {
+                let reply = worker.recv_timeout(Duration::from_secs(5)).expect("cached check finishes without network");
+                let (tx, rx) = channel();
+                tx.send(reply).expect("receiver");
+                updates.worker = Some(rx);
+                draw(&mut updates, true, false);
+            }
+            assert_eq!(updates.offered().map(Release::version_label).as_deref(), Some(expected.as_str()));
+            assert!(!updates.open, "only Home says so");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("isolated app folders");
+        let cache = dir.path().join("cache");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "updates::tests::the_first_frame_offers_the_saved_release_during_the_startup_throttle"])
+            .env(CHILD, &cache)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .env(craft_update::pins::PATH_ENV, dir.path().join("versions.json"))
+            .env("CRAFT_ANYTHING_PRETEND_VERSION", VERSION)
+            .env("https_proxy", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .status()
+            .expect("isolated startup check test");
+        assert!(status.success());
+    }
+
     #[test]
     fn startup_throttles_failed_attempts_across_launches_and_keeps_any_saved_offer() {
         let interval = STARTUP_INTERVAL.as_secs();
